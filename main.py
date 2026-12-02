@@ -330,10 +330,16 @@ async def scrape_listing_detail(page, url: str, client: httpx.AsyncClient) -> di
     extracted = await page.evaluate("""() => {
         // Title — on 999.md detail pages the real title is in <h2>; the
         // <h1> is an empty `introjs-tooltip-title` placeholder. Try h2 first.
+        // The cookie banner's own <h2> ("Ținem la confidențialitatea ta")
+        // comes first in the DOM, so skip anything inside the banner
+        // (verified live 2026-12-02: every scrape returned the banner title).
         let title = '';
         for (const sel of ['h2', 'h1', '[class*="title"]']) {
-            const el = document.querySelector(sel);
-            if (el && el.innerText.trim()) { title = el.innerText.trim(); break; }
+            const el = [...document.querySelectorAll(sel)].find(e =>
+                e.innerText.trim() &&
+                !e.closest('[aria-labelledby="cc-banner-title"]') &&
+                !e.closest('[class*="ConsentBanner"]'));
+            if (el) { title = el.innerText.trim(); break; }
         }
 
         // Price: the listing detail page has exactly one element with class
@@ -508,6 +514,7 @@ async def cmd_scrape():
         browser = await pw.chromium.launch(headless=HEADLESS)
         ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
         page = await ctx.new_page()
+        await install_consent_handler(page)
 
         await login(page)
 
@@ -689,6 +696,7 @@ async def fill_dropdown(page, label_text: str, value: str) -> bool:
                 kind: 'listbox',
                 testid: combo.getAttribute('data-testid'),
                 currentValue: combo.value || '',
+                disabled: combo.getAttribute('aria-disabled') === 'true',
             }};
         }}
 
@@ -782,6 +790,14 @@ async def fill_dropdown(page, label_text: str, value: str) -> bool:
     # If the combobox already shows the desired value, skip clicking.
     if info["currentValue"].strip().lower() == value.lower():
         return True
+
+    # A dependent dropdown stays aria-disabled until its parent is chosen
+    # (spare parts since 2026-12: "Fel" waits for "Tip", "Model" for
+    # "Marcă"). Clicking it would only burn a 2 s timeout; the fill fixpoint
+    # comes back to it once the parent is set.
+    if info.get("disabled"):
+        print(f"      [DBG] '{label_text}': disabled until its parent field is set")
+        return False
 
     input_sel = f'input[data-testid="{testid}"]'
 
@@ -921,6 +937,53 @@ async def select_currency(page, currency: str) -> bool:
     return False
 
 
+# ── Offer type radio (Vând | Cumpăr | Schimb …) ───────────────────────────────
+async def select_offer_type(page, wanted: str = "Vând") -> bool:
+    """
+    Pick the "Tip ofertă" / "Tipul ofertei" radio. Since 2026-12 the cars
+    and mobile-phones add forms open with NO offer type selected, and every
+    other field (Marcă, Preț, Regiune, titles, photos …) only mounts after
+    one is picked — so without this the form stays at ~50 %, no publish
+    button exists and the run fails with "No publish button found"
+    (verified live 2026-12-02). Spare parts still preselect it.
+
+    Leaves an existing choice alone. True once a radio in the group is set,
+    False when the form has no offer-type radios (yet).
+    """
+    radio = page.get_by_role("radio", name=wanted, exact=True)
+    if not await radio.count():
+        return False
+    radio = radio.first
+    try:
+        already = await radio.evaluate("""(r) => {
+            const all = [...document.querySelectorAll('input[type="radio"]')];
+            const group = r.name ? all.filter(x => x.name === r.name) : [r];
+            return group.some(x => x.checked);
+        }""")
+    except Exception:
+        already = False
+    if already:
+        return True
+    rid = await radio.get_attribute("id") or ""
+    attempts = [lambda: radio.check(timeout=2000)]
+    if rid:
+        attempts.append(lambda: page.locator(f'label[for="{rid}"]').first.click(timeout=2000))
+    attempts.append(lambda: radio.check(timeout=2000, force=True))
+    for attempt in attempts:
+        try:
+            await attempt()
+        except Exception:
+            pass
+        await page.wait_for_timeout(400)
+        try:
+            if await radio.is_checked():
+                await page.wait_for_timeout(800)   # let the rest of the form mount
+                return True
+        except Exception:
+            pass
+    return False
+
+
 # ── Tick a single feature checkbox by its label text ──────────────────────────
 async def tick_checkbox(page, label: str) -> bool:
     """
@@ -1039,6 +1102,54 @@ async def dismiss_onboarding(page) -> bool:
     except Exception:
         return False
     return bool(acted)
+
+
+# ── Cookie-consent banner ─────────────────────────────────────────────────────
+# 999.md's GDPR banner ("Ținem la confidențialitatea ta", buttons "Acceptă
+# toate" / "Setări cookie"), live since 2026-11. Its full-page
+# `ConsentBanner…__overlay` swallows every click, so Playwright retried the
+# final "Publică și continuă" click until the 30 s timeout with "<section
+# role="dialog" aria-labelledby="cc-banner-title"> … intercepts pointer
+# events". It can mount mid-run, after earlier ads already went through
+# (2026-11-03: ad 1 OK, ad 2 blocked). Accepting stores the `cc_consent`
+# cookie and the banner stays gone for the rest of the browser context.
+CONSENT_BANNER = 'section[aria-labelledby="cc-banner-title"]'
+
+
+async def dismiss_consent(page) -> None:
+    """Accept the cookie banner. If the button can't be clicked, hide the
+    banner and its overlay instead (hide, not remove: they are React nodes)."""
+    try:
+        await page.locator(
+            f'{CONSENT_BANNER} button[class*="banner__accept"], '
+            f'{CONSENT_BANNER} button:has-text("Acceptă toate")'
+        ).first.click(timeout=3000)
+        await page.wait_for_timeout(300)
+    except Exception:
+        pass
+    try:
+        await page.evaluate("""(sel) => {
+            for (const el of document.querySelectorAll(
+                    sel + ', [class*="ConsentBanner"][class*="__overlay"]')) {
+                el.style.setProperty('display', 'none', 'important');
+            }
+        }""", CONSENT_BANNER)
+    except Exception:
+        pass
+
+
+async def install_consent_handler(page) -> None:
+    """
+    Register `dismiss_consent` as a Playwright locator handler: whenever the
+    banner is visible, Playwright runs it before any click/fill/check and
+    before every retry, so a banner that shows up halfway through a run can
+    no longer block a click. Call once per page.
+    """
+    async def _handler():
+        print("    Cookie banner on screen — accepting it …")
+        await dismiss_consent(page)
+
+    await page.add_locator_handler(page.locator(CONSENT_BANNER), _handler)
 
 # ── Repost command ────────────────────────────────────────────────────────────
 MAX_WIZARD_STEPS = 5   # transport/cars uses a multi-step form; most are 1 step
@@ -1214,6 +1325,20 @@ async def _find_submit(page):
     return submit, btn_text, testid
 
 
+# 999.md renames add-form labels now and then, while a cached listing keeps
+# the label its source ad showed. Old label → new label(s) to try.
+ATTR_LABEL_ALIASES = {
+    "Motor": ("Capacitate cilindrică",),   # cars, renamed by 2026-12-02 (same "1.5 l" options)
+}
+
+
+async def _fill_attr(page, key: str, value: str) -> bool:
+    for label in (key, *ATTR_LABEL_ALIASES.get(key, ())):
+        if await fill_dropdown(page, label, value):
+            return True
+    return False
+
+
 async def _fill_visible_fields(page, listing: dict, done: dict) -> int:
     """
     Fill every listing field that exists on the CURRENT form state and
@@ -1243,6 +1368,11 @@ async def _fill_visible_fields(page, listing: dict, done: dict) -> int:
             done[key] = True
         print(f"    {desc} → {'✓' if ok else '·'}")
 
+    # Offer type first: on cars/phones nothing else mounts until it is set.
+    await once("offer_type",
+               lambda: select_offer_type(page, "Vând"),
+               "Tip ofertă='Vând'")
+
     # Region (always Chișinău)
     await once("region",
                lambda: fill_dropdown(page, "Regiune", "Chișinău"),
@@ -1269,7 +1399,7 @@ async def _fill_visible_fields(page, listing: dict, done: dict) -> int:
                        f"{attr_key}={attr_val!r}")
         else:
             await once(f"attr:{attr_key}",
-                       lambda k=attr_key, v=attr_val: fill_dropdown(page, k, v),
+                       lambda k=attr_key, v=attr_val: _fill_attr(page, k, v),
                        f"{attr_key}={attr_val!r}")
 
     # Checkbox feature lists (Dotări, Securitate, …)
@@ -1454,6 +1584,15 @@ async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
             submit, btn_text, btn_testid = await _find_submit(page)
             if not re.search(r"continua[țt]i", btn_text, re.I):
                 break
+            # A "Continuați" click can itself create the ad: on cars with the
+            # month's free slot used up it is the final CTA and lands on the
+            # fee page (2026-12-02, 62121 Volvo). A dry run must never click it.
+            if dry_run:
+                log_entry["status"] = "dry_run"
+                log_entry["error"] = (f"DRY RUN — stopped before {btn_text!r} "
+                                      f"(step {step}); it may create the ad")
+                print(f"    [DRY RUN] CTA {btn_text!r}; not clicked.")
+                return log_entry
             print(f"    Step {step}: CTA is {btn_text!r} — advancing …")
             sig_before = await _form_signature(page)
             await submit.click()
@@ -1573,6 +1712,7 @@ async def cmd_repost():
         browser = await pw.chromium.launch(headless=HEADLESS)
         ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
         page = await ctx.new_page()
+        await install_consent_handler(page)
 
         await login(page)
 

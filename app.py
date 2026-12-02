@@ -124,6 +124,7 @@ async def scrape_account(acc: dict, max_active: int = 30,
         browser = await pw.chromium.launch(headless=True)
         ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
         page = await ctx.new_page()
+        await core.install_consent_handler(page)
 
         await core.login(page)
 
@@ -261,6 +262,7 @@ async def repost_account(acc: dict, listings: list) -> list:
         browser = await pw.chromium.launch(headless=core.HEADLESS)
         ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
         page = await ctx.new_page()
+        await core.install_consent_handler(page)
 
         await core.login(page)
 
@@ -285,6 +287,30 @@ async def repost_account(acc: dict, listings: list) -> list:
 
         await browser.close()
         return results
+
+
+def cached_listings(username: str) -> list:
+    """An account's cached listings (the ones its list shows), minus its
+    blacklist. Empty when the account was never scanned."""
+    path = DATA_DIR / username / "listings.json"
+    try:
+        listings = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    blacklist = load_blacklist(username)
+    return [l for l in listings
+            if l.get("url", "").rstrip("/") not in blacklist]
+
+
+def _result_line(r: dict) -> str:
+    """One summary line per repost result; the reason is cut to its first
+    line (the full Playwright call log stays in the console and the log)."""
+    title = (r.get("title") or "Untitled")[:60]
+    reason = (r.get("error") or "").strip().splitlines()
+    reason = reason[0][:140] if reason else "form validation failed"
+    tag = {"success": "OK", "skipped_paid": "SKIP",
+           "needs_payment": "PAY"}.get(r.get("status"), "FAIL")
+    return f"[{tag}]  {title}" + ("" if tag == "OK" else f"\n     → {reason}")
 
 
 # ── In-app console logger ────────────────────────────────────────────────────
@@ -761,6 +787,20 @@ class App999(ctk.CTk):
         )
         self.repost_btn.pack(side="right")
 
+        self.repost_all_btn = ctk.CTkButton(
+            bot,
+            text="Post All Accounts",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=42, width=180,
+            corner_radius=10,
+            fg_color="transparent",
+            border_width=2, border_color=(_ACCENT, _ACCENT),
+            text_color=_ACCENT,
+            hover_color=(_CARD_HOVER, _CARD_HOVER),
+            command=self._start_repost_all
+        )
+        self.repost_all_btn.pack(side="right", padx=(0, 10))
+
     # ── Sidebar helpers ───────────────────────────────────────────────────────
     def _refresh_sidebar(self):
         for w in self.acc_scroll.winfo_children():
@@ -990,6 +1030,7 @@ class App999(ctk.CTk):
             return
 
         self.repost_btn.configure(state="disabled", text="Reposting…")
+        self.repost_all_btn.configure(state="disabled")
         self.status_lbl.configure(
             text=f"Reposting {len(selected)} listing(s)…")
         self._show_progress(indeterminate=True)
@@ -1017,6 +1058,111 @@ class App999(ctk.CTk):
                 text=f"Repost Selected  "
                      f"({sum(1 for v in self.listing_vars if v.get())})"
             ))
+            self.after(0, lambda: self.repost_all_btn.configure(state="normal"))
+
+    # ── Post all accounts ─────────────────────────────────────────────────────
+    def _start_repost_all(self):
+        """Repost every cached, non-blacklisted listing of every account,
+        one account after another (each gets its own login)."""
+        plan = [(acc, cached_listings(acc["username"])) for acc in self.accounts]
+        todo = [(acc, ls) for acc, ls in plan if ls]
+        no_cache = [acc["username"] for acc, ls in plan if not ls]
+        if not todo:
+            messagebox.showwarning(
+                "Nothing to post",
+                "No account has cached listings yet.\n"
+                "Select each account and press Refresh first.")
+            return
+
+        total = sum(len(ls) for _, ls in todo)
+        msg = (f"Post {total} listing(s) from {len(todo)} account(s)?\n\n"
+               + "\n".join(f"@{acc['username']}: {len(ls)}"
+                           for acc, ls in todo))
+        if no_cache:
+            msg += ("\n\nSkipped, never scanned (press Refresh on them "
+                    "first): " + ", ".join(f"@{u}" for u in no_cache))
+        msg += ("\n\nBlacklisted listings are left out. Any ad 999.md wants "
+                "a fee for is deleted again; nothing is paid.")
+        if not messagebox.askyesno("Post All Accounts", msg):
+            return
+
+        self.repost_all_btn.configure(state="disabled", text="Posting…")
+        self.repost_btn.configure(state="disabled")
+        # A scan switches the shared login (core.EMAIL) mid-run; block it.
+        self.refresh_btn.configure(state="disabled")
+        self.status_lbl.configure(
+            text=f"Posting {total} listing(s) from {len(todo)} account(s)…")
+        self._show_progress(indeterminate=True)
+        threading.Thread(
+            target=lambda: asyncio.run(self._bg_repost_all(todo)),
+            daemon=True
+        ).start()
+
+    async def _bg_repost_all(self, todo: list):
+        report = []   # (username, results, account-level error or "")
+        try:
+            for i, (acc, listings) in enumerate(todo, 1):
+                uname = acc["username"]
+                self.after(0, lambda i=i, u=uname, n=len(listings):
+                           self.status_lbl.configure(
+                               text=f"Account {i}/{len(todo)} @{u}: "
+                                    f"posting {n} listing(s)…"))
+                print(f"\n=== ALL ACCOUNTS {i}/{len(todo)}: @{uname} "
+                      f"({len(listings)} listing(s)) ===")
+                # One account failing (bad password, login captcha) must not
+                # stop the others.
+                try:
+                    report.append((uname, await repost_account(acc, listings),
+                                   ""))
+                except Exception as e:
+                    print(f"  [ERROR] @{uname}: {e}")
+                    report.append((uname, [], str(e).strip().splitlines()[0]
+                                   if str(e).strip() else repr(e)))
+        finally:
+            self.after(0, lambda r=report: self._on_repost_all_done(r))
+            self.after(0, self._hide_progress)
+            self.after(0, lambda: self.repost_all_btn.configure(
+                state="normal", text="Post All Accounts"))
+            self.after(0, lambda: self.repost_btn.configure(state="normal"))
+            self.after(0, lambda: self.refresh_btn.configure(state="normal"))
+
+    def _on_repost_all_done(self, report: list):
+        all_results = [r for _, results, _ in report for r in results]
+        ok = sum(1 for r in all_results if r.get("status") == "success")
+        skipped = sum(1 for r in all_results
+                      if r.get("status") == "skipped_paid")
+        unpaid = sum(1 for r in all_results
+                     if r.get("status") == "needs_payment")
+        self.status_lbl.configure(
+            text=f"All accounts: {ok}/{len(all_results)} posted"
+                 + (f", {skipped} skipped (no free slot)" if skipped else "")
+                 + (f", {unpaid} stuck unpaid!" if unpaid else "") + ".")
+
+        per_acc, problems = [], []
+        for uname, results, err in report:
+            if err:
+                per_acc.append(f"@{uname}: not run — {err}")
+                continue
+            n_ok = sum(1 for r in results if r.get("status") == "success")
+            per_acc.append(f"@{uname}: {n_ok}/{len(results)} posted")
+            problems += [f"@{uname}  " + _result_line(r)
+                         for r in results if r.get("status") != "success"]
+
+        print("\n=== ALL ACCOUNTS RESULTS ===\n" + "\n".join(per_acc)
+              + ("\n\n" + "\n".join(problems) if problems else "") + "\n")
+        shown = problems[:20]
+        if len(problems) > len(shown):
+            shown.append(f"… and {len(problems) - len(shown)} more "
+                         f"(open Console for all).")
+        messagebox.showinfo(
+            "Post All Accounts — Done",
+            f"Posted {ok} of {len(all_results)} listing(s)."
+            + (f"\n{skipped} skipped — 999.md wanted a fee (no free slot "
+               f"this month), never paying." if skipped else "")
+            + (f"\n{unpaid} could not be cleaned up — check cabinet → Toate "
+               f"for „Trebuie să achitați”." if unpaid else "")
+            + "\n\n" + "\n".join(per_acc)
+            + ("\n\nNot posted:\n" + "\n".join(shown) if shown else ""))
 
     def _on_repost_done(self, results: list):
         success = sum(1 for r in results if r.get("status") == "success")
