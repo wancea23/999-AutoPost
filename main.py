@@ -1465,6 +1465,52 @@ async def _fill_visible_fields(page, listing: dict, done: dict) -> int:
     return len(done) - start_count
 
 
+async def _wait_form_fields(page, timeout_ms: int, offer_ok: bool = False) -> bool:
+    """
+    Wait until the REAL form fields are mounted. The "Categoria" /
+    "Subcategorie" labels render before the AdForm request answers, so "any
+    label exists" is not enough: with the API just 1 s slow every field
+    missed and the run gave up (2026-12-22: "No publish button
+    found"). "Regiune" is on every form; offer_ok also accepts the
+    offer-type radio, which is all cars/phones show until it is picked.
+    """
+    try:
+        await page.wait_for_function("""(offerOk) => {
+            if (offerOk && [...document.querySelectorAll('input[type="radio"]')]
+                    .some(r => /^\\s*Vând\\s*$/.test(
+                        (r.labels && r.labels[0] || r.parentElement).innerText || '')))
+                return true;
+            return [...document.querySelectorAll('span[class*="title__name"]')]
+                .some(s => s.getClientRects().length
+                           && (s.innerText || '').trim().startsWith('Regiune'));
+        }""", arg=offer_ok, timeout=timeout_ms)
+        return True
+    except Exception:
+        return False
+
+
+async def _fill_form(page, listing: dict, filled: dict) -> None:
+    """
+    Run _fill_visible_fields to a fixpoint: selecting one dropdown often
+    mounts more fields or loads another one's options. While listing fields
+    are still missing, one pass without progress is not the end — the site
+    may just be slow — so stop only after two in a row.
+    """
+    wanted = ["region", "titles"] + [
+        f"attr:{a}" for a in (listing.get("attributes") or {})]
+    idle = 0
+    for _pass in range(8):
+        if await _fill_visible_fields(page, listing, filled):
+            idle = 0
+        else:
+            idle += 1
+            if idle >= 2 or all(filled.get(k) for k in wanted):
+                return
+        if not filled.get("region"):
+            await _wait_form_fields(page, 30_000)
+        await page.wait_for_timeout(4000 if idle else 500)
+
+
 async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
     title = listing.get("title", "Untitled")
     print(f"  Reposting: {title}")
@@ -1517,20 +1563,17 @@ async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
         await page.wait_for_timeout(2000)
 
     # Wait for the add form to actually mount before filling anything.
-    # Two deliberate choices here:
-    #   • accept ANY field label (`title__name`), not just "Preț" — a
-    #     multi-step wizard's first step may not contain the price field;
-    #   • retry with a reload — the SPA sometimes hangs on first load
-    #     (this was the intermittent "Add form did not load" failure on
-    #     phone-and-communication/mobile-phones).
+    # Retry with a reload — the SPA sometimes hangs on first load (this was
+    # the intermittent "Add form did not load" failure on
+    # phone-and-communication/mobile-phones). On the last attempt any field
+    # label will do, in case a form has neither "Regiune" nor an offer type
+    # on its first step.
     form_ok = False
     for attempt in range(1, 4):
-        for _ in range(10):
-            if await page.locator('span[class*="title__name"]').count():
-                form_ok = True
-                break
-            await page.wait_for_timeout(1000)
-        if form_ok:
+        form_ok = await _wait_form_fields(page, 30_000, offer_ok=True)
+        if not form_ok and attempt == 3:
+            form_ok = await page.locator('span[class*="title__name"]').count() > 0
+        if form_ok or attempt == 3:
             break
         print(f"    Form not mounted (attempt {attempt}/3) — reloading …")
         await page.reload(wait_until="domcontentloaded")
@@ -1575,12 +1618,7 @@ async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
             # Some categories hide most checkbox features behind an
             # "Afișează totul" expander — open before filling each step.
             await expand_collapsibles(page)
-            # Fill to a fixpoint: selecting one dropdown often mounts more
-            # fields (mobile-phones shows only "Tip dispozitiv" at first).
-            for _pass in range(6):
-                if await _fill_visible_fields(page, listing, filled) == 0:
-                    break
-                await page.wait_for_timeout(500)
+            await _fill_form(page, listing, filled)
             submit, btn_text, btn_testid = await _find_submit(page)
             if not re.search(r"continua[țt]i", btn_text, re.I):
                 break
@@ -1646,6 +1684,12 @@ async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
                                       f"(page: {page.url})")
                 print(f"    [ERROR] {log_entry['error']}")
                 return log_entry
+            if not filled.get("region"):
+                log_entry["status"] = "incomplete"
+                log_entry["error"] = ("Formularul nu s-a încărcat complet "
+                                      "(Regiune lipsă) — nu am trimis nimic.")
+                print(f"    [ERROR] {log_entry['error']}")
+                return log_entry
             await submit.click()
 
         # Watch the outcome for up to ~24 s: either 999.md redirects to the
@@ -1653,16 +1697,37 @@ async def repost_listing(page, listing: dict, dry_run: bool = False) -> dict:
         # form. Capture those errors verbatim so the log says WHY it failed.
         form_errors: list[str] = []
         new_url = page.url
-        for _ in range(8):
-            if _is_published(new_url):
+        for submit_try in (1, 2):
+            for _ in range(8):
+                if _is_published(new_url):
+                    break
+                await page.wait_for_timeout(3000)
+                new_url = page.url
+                if _is_published(new_url):
+                    break
+                form_errors = await _visible_form_errors(page)
+                if form_errors:
+                    break
+            # Empty required dropdowns ("Selectați o variantă din lista") are
+            # caught in the browser, so no ad was created: fill them again and
+            # resubmit once. Any other error is final — a blind resubmit could
+            # create the ad twice.
+            if submit_try == 2 or _is_published(new_url) or not any(
+                    re.search(r"selecta[țt]i o variant", e, re.I)
+                    for e in form_errors):
                 break
-            await page.wait_for_timeout(3000)
+            print("    Required fields were empty — filling them again …")
+            filled = {k: v for k, v in filled.items()
+                      if k == "photos" or k.startswith("feat:")}
+            await _fill_form(page, listing, filled)
             new_url = page.url
-            if _is_published(new_url):
+            if _is_published(new_url) or not filled.get("region"):
                 break
-            form_errors = await _visible_form_errors(page)
-            if form_errors:
+            submit, btn_text, btn_testid = await _find_submit(page)
+            if btn_testid == "header-search-button" or not btn_text:
                 break
+            form_errors = []
+            await submit.click()
 
         if _is_published(new_url):
             log_entry["status"], note = _classify_publish(new_url)
